@@ -424,6 +424,198 @@ class VirtualFileSystem:
 
         return heap.top_k(top)
 
+    def append(self, path: str, text: str) -> Inode:
+        """Append text (with newline separator if non-empty) to a file, creating if missing."""
+        abs_path = self.normalize_path(path)
+        parent, name = self._resolve_parent(abs_path)
+        existing = parent.get_child(name)
+        if existing is None:
+            return self.write(abs_path, text)
+        target_node = self._resolve_terminal(existing)
+        inode = self._get_inode(target_node)
+        if inode.inode_type is InodeType.DIR:
+            raise IsADirectoryError(f"'{target_node.full_path()}' is a directory")
+        new_content = f"{inode.content}\n{text}" if inode.content else text
+        return self.write(target_node.full_path(), new_content)
+
+    def stat(self, path: str) -> dict[str, object]:
+        """Inspect inode metadata for `path` (does not follow terminal symlinks)."""
+        abs_path = self.normalize_path(path)
+        node = self._walk(abs_path)
+        inode = self._get_inode(node)
+        return {
+            "path": node.full_path(),
+            "inode_id": inode.inode_id,
+            "type": inode.inode_type.value,
+            "size": inode.size,
+            "mtime": inode.mtime,
+            "target": inode.target,
+            "cached": inode.inode_id in self._cache.order(),
+        }
+
+    def tree(self, path: str = ".") -> list[str]:
+        """Render the N-ary directory hierarchy starting at `path`."""
+        abs_path = self.normalize_path(path)
+        start = self._resolve_terminal(self._walk(abs_path))
+        start_inode = self._get_inode(start)
+        header = start.full_path()
+        if start_inode.inode_type is InodeType.DIR and not header.endswith("/"):
+            header += "/"
+        lines = [header]
+
+        def _render(node: TreeNode, prefix: str) -> None:
+            children = sorted(node.list_children(), key=lambda c: c.name)
+            for idx, child in enumerate(children):
+                is_last = idx == len(children) - 1
+                branch = "└── " if is_last else "├── "
+                child_inode = self._get_inode(child)
+                label = child.name
+                if child_inode.inode_type is InodeType.DIR:
+                    label += "/"
+                elif child_inode.inode_type is InodeType.SYMLINK and child_inode.target is not None:
+                    label += f" -> {child_inode.target}"
+                lines.append(f"{prefix}{branch}{label}")
+                if child_inode.inode_type is InodeType.DIR:
+                    _render(child, prefix + ("    " if is_last else "│   "))
+
+        if start_inode.inode_type is InodeType.DIR:
+            _render(start, "")
+        return lines
+
+    def _is_descendant(self, ancestor: TreeNode, candidate: TreeNode) -> bool:
+        curr: TreeNode | None = candidate
+        while curr is not None:
+            if curr is ancestor:
+                return True
+            curr = curr.parent
+        return False
+
+    def mv(self, src: str, dst: str) -> str:
+        """Move or rename a node, keeping Tree, PrefixTrie, and DirectedGraph synchronized."""
+        abs_src = self.normalize_path(src)
+        if abs_src == "/":
+            raise InvalidOperationError("Cannot move root directory '/'")
+        src_parent, src_name = self._resolve_parent(abs_src)
+        src_node = src_parent.get_child(src_name)
+        if src_node is None:
+            raise NotFoundError(f"No such file or directory: '{abs_src}'")
+
+        abs_dst = self.normalize_path(dst)
+        dst_existing: TreeNode | None = None
+        try:
+            dst_existing = self._walk(abs_dst)
+        except NotFoundError:
+            dst_existing = None
+
+        if dst_existing is not None:
+            if self._get_inode(dst_existing).inode_type is InodeType.DIR:
+                dst_parent = dst_existing
+                new_name = src_node.name
+            else:
+                raise AlreadyExistsError(f"'{abs_dst}' already exists")
+        else:
+            dst_parent, new_name = self._resolve_parent(abs_dst)
+
+        if self._is_descendant(src_node, dst_parent):
+            raise InvalidOperationError(f"Cannot move '{abs_src}' into its own descendant")
+        if dst_parent.get_child(new_name) is not None:
+            target_path = (
+                f"/{new_name}"
+                if dst_parent is self._root
+                else f"{dst_parent.full_path()}/{new_name}"
+            )
+            raise AlreadyExistsError(f"'{target_path}' already exists")
+
+        # Record old symlink paths before detaching
+        entries = self._collect_subtree(src_node)
+        old_symlinks = [
+            (entry_node, entry_node.full_path(), entry_inode.target)
+            for entry_node, entry_inode in entries
+            if entry_inode.inode_type is InodeType.SYMLINK and entry_inode.target is not None
+        ]
+
+        src_parent.remove_child(src_name)
+        if src_name != new_name:
+            self._trie.delete(src_name, src_node.inode_id)
+            src_node.name = new_name
+            self._trie.insert(new_name, src_node.inode_id)
+        dst_parent.add_child(src_node)
+
+        for sym_node, old_path, target in old_symlinks:
+            self._symlink_graph.remove_node(old_path)
+            self._symlink_graph.add_edge(sym_node.full_path(), target)
+
+        return src_node.full_path()
+
+    def cp(self, src: str, dst: str, recursive: bool = False) -> Inode:
+        """Copy a file, symlink, or directory (-r) with fresh inodes and synchronized indexes."""
+        abs_src = self.normalize_path(src)
+        src_node = self._walk(abs_src)
+        src_inode = self._get_inode(src_node)
+        if src_inode.inode_type is InodeType.DIR and not recursive:
+            raise IsADirectoryError(f"'{abs_src}' is a directory (use cp -r)")
+
+        abs_dst = self.normalize_path(dst)
+        dst_existing: TreeNode | None = None
+        try:
+            dst_existing = self._walk(abs_dst)
+        except NotFoundError:
+            dst_existing = None
+
+        if dst_existing is not None:
+            if self._get_inode(dst_existing).inode_type is InodeType.DIR:
+                dst_parent = dst_existing
+                new_name = src_node.name
+            else:
+                raise AlreadyExistsError(f"'{abs_dst}' already exists")
+        else:
+            dst_parent, new_name = self._resolve_parent(abs_dst)
+
+        if src_inode.inode_type is InodeType.DIR and self._is_descendant(src_node, dst_parent):
+            raise InvalidOperationError(f"Cannot copy '{abs_src}' into its own descendant")
+        if dst_parent.get_child(new_name) is not None:
+            raise AlreadyExistsError(f"Destination '{new_name}' already exists")
+
+        def _clone(node: TreeNode, parent: TreeNode, name: str) -> Inode:
+            orig_inode = self._get_inode(node)
+            cloned_inode = self._alloc_inode(
+                orig_inode.inode_type,
+                content=orig_inode.content,
+                target=orig_inode.target,
+            )
+            cloned_node = TreeNode(name=name, inode_id=cloned_inode.inode_id)
+            parent.add_child(cloned_node)
+            self._node_by_inode.put(cloned_inode.inode_id, cloned_node)
+            self._trie.insert(name, cloned_inode.inode_id)
+            if cloned_inode.inode_type is InodeType.SYMLINK and cloned_inode.target is not None:
+                self._symlink_graph.add_edge(cloned_node.full_path(), cloned_inode.target)
+            elif cloned_inode.inode_type is InodeType.DIR:
+                for child in sorted(node.list_children(), key=lambda c: c.name):
+                    _clone(child, cloned_node, child.name)
+            return cloned_inode
+
+        return _clone(src_node, dst_parent, new_name)
+
+    def grep(self, pattern: str, path: str = ".") -> list[tuple[str, int, str]]:
+        """BFS file content search using custom FIFO Queue returning (path, line_no, line)."""
+        abs_path = self.normalize_path(path)
+        start = self._resolve_terminal(self._walk(abs_path))
+        results: list[tuple[str, int, str]] = []
+        queue: Queue[TreeNode] = Queue()
+        queue.enqueue(start)
+
+        while not queue.is_empty():
+            curr = queue.dequeue()
+            inode = self._get_inode(curr)
+            if inode.inode_type is InodeType.FILE:
+                for lineno, line in enumerate(inode.content.splitlines(), start=1):
+                    if pattern in line:
+                        results.append((curr.full_path(), lineno, line))
+            elif inode.inode_type is InodeType.DIR:
+                for child in sorted(curr.list_children(), key=lambda c: c.name):
+                    queue.enqueue(child)
+        return results
+
     def stats(self) -> dict[str, object]:
         files = 0
         dirs = 0
