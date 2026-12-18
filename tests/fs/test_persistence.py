@@ -26,6 +26,9 @@ def test_save_and_load_preserves_tree_inodes_trie_symlinks_and_cwd(tmp_path: Pat
     reloaded = load_snapshot(snap, cache_capacity=3)
     assert reloaded.pwd() == "/proj/src"
     assert reloaded.cat("/proj/src/main.py") == "print('persisted')"
+    assert reloaded.stat("/proj/src/main.py")["modified_at"] == pytest.approx(
+        vfs.stat("/proj/src/main.py")["modified_at"]
+    )
     assert reloaded.cat("/proj/entry") == "print('persisted')"
     assert reloaded.autocomplete("ma") == ["/proj/src/main.py"]
     assert reloaded.du("/proj", top=1, by="size")[0][0] == "/proj/src/main.py"

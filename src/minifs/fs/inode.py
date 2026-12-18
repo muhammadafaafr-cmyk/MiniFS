@@ -22,3 +22,4 @@ class Inode:
     size: int = 0
     target: str | None = None
     mtime: int = 0
+    modified_at: float = 0.0

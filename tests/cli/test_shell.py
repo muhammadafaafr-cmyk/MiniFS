@@ -1,5 +1,6 @@
 import os
 import pty
+import re
 import select
 import subprocess
 import sys
@@ -82,8 +83,19 @@ def test_shell_multi_mkdir_and_ls_long_flag() -> None:
     shell.execute("write /Games/score.txt 100")
     shell.execute("ln -s /Games/score.txt /top_score")
     out = shell.execute("ls -la")
-    assert "Games" in out
+    assert "Date Modified" in out
+    assert "Games/" in out
     assert "top_score -> /Games/score.txt" in out
+
+    # Verify formatted date pattern like "19 Dec 01:19" or " 7 Dec 19:51"
+    assert re.search(r"[ \d]\d [A-Z][a-z]{2} \d{2}:\d{2}", out)
+
+    stat_out = shell.execute("stat /Games/score.txt")
+    assert "Modified:" in stat_out
+    assert re.search(r"[ \d]\d [A-Z][a-z]{2} \d{2}:\d{2}:\d{2} \(seq #\d+\)", stat_out)
+
+    du_out = shell.execute("du /Games --top 2")
+    assert re.search(r"[ \d]\d [A-Z][a-z]{2} \d{2}:\d{2}", du_out)
 
 
 def test_shell_live_pty_tab_autocompletion() -> None:

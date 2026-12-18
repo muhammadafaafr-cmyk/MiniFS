@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shlex
+from datetime import datetime
 from pathlib import Path
 
 try:
@@ -73,6 +74,12 @@ _HELP_TEXT = """MiniFS commands:
   reset                          Wipe filesystem back to an empty '/'
   help                           Show this help
   exit | quit                    Exit MiniFS shell"""
+
+
+def _format_timestamp(ts: float, include_seconds: bool = False) -> str:
+    dt = datetime.fromtimestamp(ts)
+    time_fmt = "%b %H:%M:%S" if include_seconds else "%b %H:%M"
+    return f"{dt.day:>2} {dt.strftime(time_fmt)}"
 
 
 class Shell:
@@ -265,16 +272,18 @@ class Shell:
 
     def _format_stat(self, path: str) -> str:
         info = self.vfs.stat(path)
+        mod_ts = float(info["modified_at"])  # type: ignore[arg-type]
+        formatted_mod = _format_timestamp(mod_ts, include_seconds=True)
         lines = [
-            f"Path:   {info['path']}",
-            f"Inode:  {info['inode_id']}",
-            f"Type:   {info['type']}",
-            f"Size:   {info['size']} B",
-            f"MTime:  {info['mtime']}",
-            f"Cached: {info['cached']}",
+            f"Path:     {info['path']}",
+            f"Inode:    {info['inode_id']}",
+            f"Type:     {info['type']}",
+            f"Size:     {info['size']} B",
+            f"Modified: {formatted_mod} (seq #{info['mtime']})",
+            f"Cached:   {info['cached']}",
         ]
         if info["target"] is not None:
-            lines.append(f"Target: {info['target']}")
+            lines.append(f"Target:   {info['target']}")
         return "\n".join(lines)
 
     def _handle_ls(self, args: list[str]) -> str:
@@ -288,16 +297,26 @@ class Shell:
         if not long_fmt:
             return "\n".join(self.vfs.ls(target))
 
-        lines: list[str] = []
-        for name, inode in self.vfs.ls_detailed(target):
+        entries = self.vfs.ls_detailed(target)
+        if not entries:
+            return ""
+        lines = ["Type       Size  Date Modified  Name"]
+        for name, inode in entries:
             if inode.inode_type is InodeType.DIR:
                 kind = "d"
+                size_str = "-"
+                display_name = f"{name}/"
             elif inode.inode_type is InodeType.SYMLINK:
                 kind = "l"
+                size_str = "-"
+                suffix = f" -> {inode.target}" if inode.target is not None else ""
+                display_name = f"{name}{suffix}"
             else:
                 kind = "-"
-            suffix = f" -> {inode.target}" if inode.target is not None else ""
-            lines.append(f"{kind}  {inode.size:>7} B  mtime={inode.mtime:<4}  {name}{suffix}")
+                size_str = f"{inode.size} B"
+                display_name = name
+            date_str = _format_timestamp(inode.modified_at)
+            lines.append(f"{kind:<4} {size_str:>10}  {date_str:<13}  {display_name}")
         return "\n".join(lines)
 
     def _handle_du(self, args: list[str]) -> str:
@@ -325,7 +344,12 @@ class Shell:
         rows = self.vfs.du(path=path, top=top, by=by)
         if not rows:
             return "(no files)"
-        return "\n".join(f"{size:>8} B  mtime={mtime:<4}  {fpath}" for fpath, size, mtime in rows)
+        lines = ["      Size  Date Modified  Path"]
+        for fpath, size, _ in rows:
+            mod_ts = float(self.vfs.stat(fpath)["modified_at"])  # type: ignore[arg-type]
+            date_str = _format_timestamp(mod_ts)
+            lines.append(f"{size:>8} B  {date_str:<13}  {fpath}")
+        return "\n".join(lines)
 
     def _format_stats(self) -> str:
         s = self.vfs.stats()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from fnmatch import fnmatch
 
@@ -73,6 +74,7 @@ class VirtualFileSystem:
                 "content": inode.content,
                 "target": inode.target,
                 "mtime": inode.mtime,
+                "modified_at": inode.modified_at,
                 "children": [
                     _dump_node(child)
                     for child in sorted(node.list_children(), key=lambda c: c.name)
@@ -115,6 +117,8 @@ class VirtualFileSystem:
             raw_target = raw.get("target")
             target = str(raw_target) if raw_target is not None else None
             mtime = int(raw.get("mtime", 0))  # type: ignore[arg-type]
+            raw_mod = raw.get("modified_at")
+            modified_at = float(raw_mod) if raw_mod is not None else time.time()
 
             inode = Inode(
                 inode_id=inode_id,
@@ -123,6 +127,7 @@ class VirtualFileSystem:
                 size=len(content.encode("utf-8")),
                 target=target,
                 mtime=mtime,
+                modified_at=modified_at,
             )
             vfs._inodes.put(inode_id, inode)
 
@@ -186,6 +191,7 @@ class VirtualFileSystem:
             size=len(content.encode("utf-8")),
             target=target,
             mtime=self._tick(),
+            modified_at=time.time(),
         )
         self._inodes.put(inode_id, inode)
         return inode
@@ -309,6 +315,7 @@ class VirtualFileSystem:
             if inode.inode_type is InodeType.DIR:
                 raise IsADirectoryError(f"'{abs_path}' is a directory")
             inode.mtime = self._tick()
+            inode.modified_at = time.time()
             return inode
 
         inode = self._alloc_inode(InodeType.FILE)
@@ -330,6 +337,7 @@ class VirtualFileSystem:
             inode.content = text
             inode.size = len(text.encode("utf-8"))
             inode.mtime = self._tick()
+            inode.modified_at = time.time()
             self._cache.put(inode.inode_id, text)
             return inode
 
@@ -559,6 +567,7 @@ class VirtualFileSystem:
             "type": inode.inode_type.value,
             "size": inode.size,
             "mtime": inode.mtime,
+            "modified_at": inode.modified_at,
             "target": inode.target,
             "cached": inode.inode_id in self._cache.order(),
         }
