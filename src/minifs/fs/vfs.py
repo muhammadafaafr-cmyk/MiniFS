@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from minifs.core.graph import DirectedGraph
 from minifs.core.hashmap import HashMap
 from minifs.core.linked_list import LRUCache
 from minifs.core.stack import Stack
@@ -15,6 +16,7 @@ from minifs.fs.errors import (
     IsADirectoryError,
     NotADirectoryError,
     NotFoundError,
+    SymlinkLoopError,
 )
 from minifs.fs.inode import Inode, InodeType
 
@@ -43,6 +45,7 @@ class VirtualFileSystem:
         self._cache: LRUCache[int, str] = LRUCache(capacity=cache_capacity)
         self._cd_history: Stack[str] = Stack()
         self._undo_stack: Stack[_UndoRecord] = Stack()
+        self._symlink_graph: DirectedGraph = DirectedGraph()
 
         root_inode = self._alloc_inode(InodeType.DIR)
         self._root = TreeNode(name="/", inode_id=root_inode.inode_id)
@@ -78,11 +81,10 @@ class VirtualFileSystem:
             raise NotFoundError(f"Inode {node.inode_id} missing for '{node.full_path()}'")
         return inode
 
-    def normalize_path(self, path: str) -> str:
-        """Resolve '.', '..', redundant slashes, and relative paths into canonical POSIX form."""
+    def _normalize_from_base(self, base: str, path: str) -> str:
         if not path:
             raise InvalidOperationError("Path cannot be empty")
-        raw = path if path.startswith("/") else f"{self._cwd.full_path()}/{path}"
+        raw = path if path.startswith("/") else f"{base}/{path}"
         parts: list[str] = []
         for segment in raw.split("/"):
             if not segment or segment == ".":
@@ -93,6 +95,20 @@ class VirtualFileSystem:
             else:
                 parts.append(segment)
         return "/" + "/".join(parts)
+
+    def normalize_path(self, path: str) -> str:
+        """Resolve '.', '..', redundant slashes, and relative paths into canonical POSIX form."""
+        return self._normalize_from_base(self._cwd.full_path(), path)
+
+    def _resolve_terminal(self, node: TreeNode) -> TreeNode:
+        """Follow terminal symlink chains via DirectedGraph DFS, raising ELOOP on cycles."""
+        inode = self._get_inode(node)
+        if inode.inode_type is not InodeType.SYMLINK:
+            return node
+        final_target, cycle = self._symlink_graph.resolve_chain(node.full_path())
+        if cycle is not None:
+            raise SymlinkLoopError(" -> ".join(cycle))
+        return self._walk(final_target)
 
     def _walk(self, abs_path: str) -> TreeNode:
         """Walk the N-ary tree to an exact normalized path without following terminal symlinks."""
@@ -189,9 +205,10 @@ class VirtualFileSystem:
         parent, name = self._resolve_parent(abs_path)
         existing = parent.get_child(name)
         if existing is not None:
-            inode = self._get_inode(existing)
+            target_node = self._resolve_terminal(existing)
+            inode = self._get_inode(target_node)
             if inode.inode_type is InodeType.DIR:
-                raise IsADirectoryError(f"'{abs_path}' is a directory")
+                raise IsADirectoryError(f"'{target_node.full_path()}' is a directory")
             inode.content = text
             inode.size = len(text.encode("utf-8"))
             inode.mtime = self._tick()
@@ -207,19 +224,33 @@ class VirtualFileSystem:
 
     def cat(self, path: str) -> str:
         abs_path = self.normalize_path(path)
-        node = self._walk(abs_path)
+        node = self._resolve_terminal(self._walk(abs_path))
         inode = self._get_inode(node)
         if inode.inode_type is InodeType.DIR:
-            raise IsADirectoryError(f"'{abs_path}' is a directory")
+            raise IsADirectoryError(f"'{node.full_path()}' is a directory")
         cached = self._cache.get(inode.inode_id)
         if cached is not None:
             return cached
         self._cache.put(inode.inode_id, inode.content)
         return inode.content
 
+    def ln_s(self, target: str, link_path: str) -> Inode:
+        """Create a symbolic link at `link_path` pointing to `target` (allows dangling/cyclic)."""
+        abs_link = self.normalize_path(link_path)
+        parent, name = self._resolve_parent(abs_link)
+        if parent.get_child(name) is not None:
+            raise AlreadyExistsError(f"'{abs_link}' already exists")
+        abs_target = self._normalize_from_base(parent.full_path(), target)
+        inode = self._alloc_inode(InodeType.SYMLINK, target=abs_target)
+        node = TreeNode(name=name, inode_id=inode.inode_id)
+        parent.add_child(node)
+        self._node_by_inode.put(inode.inode_id, node)
+        self._symlink_graph.add_edge(abs_link, abs_target)
+        return inode
+
     def ls(self, path: str = ".") -> list[str]:
         abs_path = self.normalize_path(path)
-        node = self._walk(abs_path)
+        node = self._resolve_terminal(self._walk(abs_path))
         inode = self._get_inode(node)
         if inode.inode_type is not InodeType.DIR:
             return [node.name]
@@ -230,14 +261,14 @@ class VirtualFileSystem:
             if self._cd_history.is_empty():
                 raise InvalidOperationError("No previous directory in history")
             prev_path = self._cd_history.pop()
-            target = self._walk(prev_path)
+            target = self._resolve_terminal(self._walk(prev_path))
             if self._get_inode(target).inode_type is not InodeType.DIR:
                 raise NotADirectoryError(f"'{prev_path}' is not a directory")
             self._cwd = target
             return self._cwd.full_path()
 
         abs_path = self.normalize_path(path)
-        node = self._walk(abs_path)
+        node = self._resolve_terminal(self._walk(abs_path))
         inode = self._get_inode(node)
         if inode.inode_type is not InodeType.DIR:
             raise NotADirectoryError(f"'{abs_path}' is not a directory")
@@ -263,9 +294,17 @@ class VirtualFileSystem:
 
         entries = self._collect_subtree(target)
         removed_ids = {entry_inode.inode_id for _, entry_inode in entries}
+        symlink_paths = [
+            entry_node.full_path()
+            for entry_node, entry_inode in entries
+            if entry_inode.inode_type is InodeType.SYMLINK
+        ]
 
         parent_path = parent.full_path()
         parent.remove_child(name)
+
+        for sym_path in symlink_paths:
+            self._symlink_graph.remove_node(sym_path)
 
         for _, entry_inode in entries:
             self._inodes.delete(entry_inode.inode_id)
@@ -302,6 +341,8 @@ class VirtualFileSystem:
         for node, inode in record.entries:
             self._inodes.put(inode.inode_id, inode)
             self._node_by_inode.put(inode.inode_id, node)
+            if inode.inode_type is InodeType.SYMLINK and inode.target is not None:
+                self._symlink_graph.add_edge(node.full_path(), inode.target)
         return record.root_node.full_path()
 
     def stats(self) -> dict[str, object]:
