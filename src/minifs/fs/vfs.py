@@ -41,12 +41,16 @@ class VirtualFileSystem:
         if cache_capacity < 1:
             raise InvalidOperationError("cache_capacity must be >= 1")
         self._cache_capacity = cache_capacity
+        self.reset()
+
+    def reset(self) -> None:
+        """Clear all state and reinitialize a clean empty filesystem rooted at '/'."""
         self._next_inode_id = 1
         self._clock = 0
 
         self._inodes: HashMap[int, Inode] = HashMap(initial_capacity=32)
         self._node_by_inode: HashMap[int, TreeNode] = HashMap(initial_capacity=32)
-        self._cache: LRUCache[int, str] = LRUCache(capacity=cache_capacity)
+        self._cache: LRUCache[int, str] = LRUCache(capacity=self._cache_capacity)
         self._cd_history: Stack[str] = Stack()
         self._undo_stack: Stack[_UndoRecord] = Stack()
         self._symlink_graph: DirectedGraph = DirectedGraph()
@@ -56,6 +60,112 @@ class VirtualFileSystem:
         self._root = TreeNode(name="/", inode_id=root_inode.inode_id)
         self._node_by_inode.put(root_inode.inode_id, self._root)
         self._cwd: TreeNode = self._root
+
+    def to_snapshot(self) -> dict[str, object]:
+        """Serialize the filesystem tree, inodes, clock, and cwd into a plain JSON-safe dict."""
+
+        def _dump_node(node: TreeNode) -> dict[str, object]:
+            inode = self._get_inode(node)
+            return {
+                "name": node.name,
+                "inode_id": inode.inode_id,
+                "type": inode.inode_type.value,
+                "content": inode.content,
+                "target": inode.target,
+                "mtime": inode.mtime,
+                "children": [
+                    _dump_node(child)
+                    for child in sorted(node.list_children(), key=lambda c: c.name)
+                ],
+            }
+
+        return {
+            "version": 1,
+            "next_inode_id": self._next_inode_id,
+            "clock": self._clock,
+            "cwd": self._cwd.full_path(),
+            "root": _dump_node(self._root),
+        }
+
+    @classmethod
+    def from_snapshot(
+        cls,
+        data: dict[str, object],
+        cache_capacity: int = 4,
+    ) -> VirtualFileSystem:
+        """Reconstruct a VirtualFileSystem and rebuild all in-memory indexes from a snapshot."""
+        vfs = cls(cache_capacity=cache_capacity)
+        vfs._inodes.clear()
+        vfs._node_by_inode.clear()
+        vfs._symlink_graph = DirectedGraph()
+        vfs._trie = PrefixTrie()
+
+        root_raw = data.get("root")
+        if not isinstance(root_raw, dict):
+            raise InvalidOperationError("Corrupt snapshot: missing 'root' object")
+
+        max_inode_id = 0
+
+        def _restore_node(raw: dict[str, object], parent: TreeNode | None) -> TreeNode:
+            nonlocal max_inode_id
+            inode_id = int(raw["inode_id"])  # type: ignore[arg-type]
+            max_inode_id = max(max_inode_id, inode_id)
+            inode_type = InodeType(str(raw["type"]))
+            content = str(raw.get("content", ""))
+            raw_target = raw.get("target")
+            target = str(raw_target) if raw_target is not None else None
+            mtime = int(raw.get("mtime", 0))  # type: ignore[arg-type]
+
+            inode = Inode(
+                inode_id=inode_id,
+                inode_type=inode_type,
+                content=content,
+                size=len(content.encode("utf-8")),
+                target=target,
+                mtime=mtime,
+            )
+            vfs._inodes.put(inode_id, inode)
+
+            name = str(raw["name"])
+            node = TreeNode(name=name, inode_id=inode_id)
+            if parent is not None:
+                parent.add_child(node)
+                vfs._trie.insert(name, inode_id)
+            vfs._node_by_inode.put(inode_id, node)
+
+            if inode_type is InodeType.SYMLINK and target is not None:
+                vfs._symlink_graph.add_edge(node.full_path(), target)
+
+            children_raw = raw.get("children", [])
+            if isinstance(children_raw, list):
+                for child_raw in children_raw:
+                    if isinstance(child_raw, dict):
+                        _restore_node(child_raw, node)
+            return node
+
+        try:
+            vfs._root = _restore_node(root_raw, None)
+            vfs._next_inode_id = max(
+                int(data.get("next_inode_id", max_inode_id + 1)),  # type: ignore[arg-type]
+                max_inode_id + 1,
+            )
+            vfs._clock = int(data.get("clock", 0))  # type: ignore[arg-type]
+            cwd_path = str(data.get("cwd", "/"))
+            try:
+                cwd_node = vfs._walk(cwd_path)
+                vfs._cwd = (
+                    cwd_node
+                    if vfs._get_inode(cwd_node).inode_type is InodeType.DIR
+                    else vfs._root
+                )
+            except Exception:
+                vfs._cwd = vfs._root
+        except InvalidOperationError:
+            raise
+        except Exception as exc:
+            raise InvalidOperationError(f"Corrupt snapshot: {exc}") from exc
+
+        return vfs
 
     def _tick(self) -> int:
         self._clock += 1
