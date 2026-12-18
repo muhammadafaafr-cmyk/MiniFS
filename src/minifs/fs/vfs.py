@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fnmatch import fnmatch
 
 from minifs.core.graph import DirectedGraph
 from minifs.core.hashmap import HashMap
+from minifs.core.heap import MaxHeap
 from minifs.core.linked_list import LRUCache
+from minifs.core.queue import Queue
 from minifs.core.stack import Stack
 from minifs.core.tree import TreeNode
+from minifs.core.trie import PrefixTrie
 from minifs.fs.errors import (
     AlreadyExistsError,
     DirectoryNotEmptyError,
@@ -46,6 +50,7 @@ class VirtualFileSystem:
         self._cd_history: Stack[str] = Stack()
         self._undo_stack: Stack[_UndoRecord] = Stack()
         self._symlink_graph: DirectedGraph = DirectedGraph()
+        self._trie: PrefixTrie = PrefixTrie()
 
         root_inode = self._alloc_inode(InodeType.DIR)
         self._root = TreeNode(name="/", inode_id=root_inode.inode_id)
@@ -170,6 +175,7 @@ class VirtualFileSystem:
                     node = TreeNode(name=segment, inode_id=inode.inode_id)
                     curr.add_child(node)
                     self._node_by_inode.put(inode.inode_id, node)
+                    self._trie.insert(node.name, inode.inode_id)
                     curr = node
                     last_inode = inode
             return last_inode
@@ -181,6 +187,7 @@ class VirtualFileSystem:
         node = TreeNode(name=name, inode_id=inode.inode_id)
         parent.add_child(node)
         self._node_by_inode.put(inode.inode_id, node)
+        self._trie.insert(node.name, inode.inode_id)
         return inode
 
     def touch(self, path: str) -> Inode:
@@ -198,6 +205,7 @@ class VirtualFileSystem:
         node = TreeNode(name=name, inode_id=inode.inode_id)
         parent.add_child(node)
         self._node_by_inode.put(inode.inode_id, node)
+        self._trie.insert(node.name, inode.inode_id)
         return inode
 
     def write(self, path: str, text: str) -> Inode:
@@ -219,6 +227,7 @@ class VirtualFileSystem:
         node = TreeNode(name=name, inode_id=inode.inode_id)
         parent.add_child(node)
         self._node_by_inode.put(inode.inode_id, node)
+        self._trie.insert(node.name, inode.inode_id)
         self._cache.put(inode.inode_id, text)
         return inode
 
@@ -245,6 +254,7 @@ class VirtualFileSystem:
         node = TreeNode(name=name, inode_id=inode.inode_id)
         parent.add_child(node)
         self._node_by_inode.put(inode.inode_id, node)
+        self._trie.insert(node.name, inode.inode_id)
         self._symlink_graph.add_edge(abs_link, abs_target)
         return inode
 
@@ -306,9 +316,10 @@ class VirtualFileSystem:
         for sym_path in symlink_paths:
             self._symlink_graph.remove_node(sym_path)
 
-        for _, entry_inode in entries:
+        for entry_node, entry_inode in entries:
             self._inodes.delete(entry_inode.inode_id)
             self._node_by_inode.delete(entry_inode.inode_id)
+            self._trie.delete(entry_node.name, entry_inode.inode_id)
             self._cache.invalidate(entry_inode.inode_id)
 
         if self._cwd.inode_id in removed_ids:
@@ -341,9 +352,68 @@ class VirtualFileSystem:
         for node, inode in record.entries:
             self._inodes.put(inode.inode_id, inode)
             self._node_by_inode.put(inode.inode_id, node)
+            self._trie.insert(node.name, inode.inode_id)
             if inode.inode_type is InodeType.SYMLINK and inode.target is not None:
                 self._symlink_graph.add_edge(node.full_path(), inode.target)
         return record.root_node.full_path()
+
+    def find(self, pattern: str, path: str = ".") -> list[str]:
+        """Level-order BFS traversal using custom FIFO Queue matching substring or glob."""
+        abs_path = self.normalize_path(path)
+        start = self._resolve_terminal(self._walk(abs_path))
+        is_glob = any(ch in pattern for ch in ("*", "?", "["))
+
+        matches: list[str] = []
+        queue: Queue[TreeNode] = Queue()
+        queue.enqueue(start)
+
+        while not queue.is_empty():
+            curr = queue.dequeue()
+            if curr is not start:
+                matched = fnmatch(curr.name, pattern) if is_glob else (pattern in curr.name)
+                if matched:
+                    matches.append(curr.full_path())
+
+            if self._get_inode(curr).inode_type is InodeType.DIR:
+                for child in sorted(curr.list_children(), key=lambda c: c.name):
+                    queue.enqueue(child)
+        return matches
+
+    def autocomplete(self, prefix: str) -> list[str]:
+        """Prefix search via global PrefixTrie returning sorted full paths."""
+        paths: list[str] = []
+        for _, inode_ids in self._trie.search_prefix(prefix):
+            for inode_id in inode_ids:
+                node = self._node_by_inode.get(inode_id)
+                if node is not None:
+                    paths.append(node.full_path())
+        return sorted(paths)
+
+    def du(self, path: str = "/", top: int = 5, by: str = "size") -> list[tuple[str, int, int]]:
+        """Rank top-K files under `path` by 'size' or 'mtime' using custom Binary MaxHeap."""
+        if by not in ("size", "mtime"):
+            raise InvalidOperationError("du --by must be 'size' or 'mtime'")
+        if top < 0:
+            raise InvalidOperationError("du --top must be >= 0")
+
+        abs_path = self.normalize_path(path)
+        start = self._resolve_terminal(self._walk(abs_path))
+
+        key_fn = (lambda item: (item[1], item[2])) if by == "size" else (lambda item: item[2])
+        heap: MaxHeap[tuple[str, int, int]] = MaxHeap(key=key_fn)
+
+        queue: Queue[TreeNode] = Queue()
+        queue.enqueue(start)
+        while not queue.is_empty():
+            curr = queue.dequeue()
+            inode = self._get_inode(curr)
+            if inode.inode_type is InodeType.FILE:
+                heap.push((curr.full_path(), inode.size, inode.mtime))
+            elif inode.inode_type is InodeType.DIR:
+                for child in curr.list_children():
+                    queue.enqueue(child)
+
+        return heap.top_k(top)
 
     def stats(self) -> dict[str, object]:
         files = 0
