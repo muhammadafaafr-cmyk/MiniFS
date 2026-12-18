@@ -1,0 +1,44 @@
+from minifs.cli.shell import Shell
+from minifs.fs.vfs import VirtualFileSystem
+
+
+def test_shell_end_to_end_commands() -> None:
+    shell = Shell(VirtualFileSystem(cache_capacity=2))
+
+    assert shell.execute("pwd") == "/"
+    assert shell.execute("mkdir -p /proj/src") == ""
+    assert shell.execute('write /proj/src/main.py "print(\'hello world\')"') == ""
+    assert shell.execute("cat /proj/src/main.py") == "print('hello world')"
+    assert shell.execute("cd /proj") == "/proj"
+    assert shell.execute("ls") == "src"
+    assert shell.execute("cd -") == "/"
+
+    # Symlink + ELOOP formatting
+    assert shell.execute("ln -s /b /a") == ""
+    assert shell.execute("ln -s /a /b") == ""
+    out = shell.execute("cat /a")
+    assert "ELOOP:" in out and "/a -> /b -> /a" in out
+
+    # Search, autocomplete, du, rm, undo, stats
+    assert shell.execute("find /proj *.py") == "/proj/src/main.py"
+    assert shell.execute("autocomplete main") == "/proj/src/main.py"
+    du_out = shell.execute("du /proj --top 3 --by size")
+    assert "/proj/src/main.py" in du_out
+
+    assert shell.execute("rm /proj/src/main.py") == ""
+    assert "Restored: /proj/src/main.py" in shell.execute("undo")
+
+    stats_out = shell.execute("stats")
+    assert "Inodes:" in stats_out
+    assert "LRU Cache:" in stats_out
+
+
+def test_shell_error_and_unknown_command_handling() -> None:
+    shell = Shell()
+    assert "Unknown command" in shell.execute("foobar")
+    assert "Usage:" in shell.execute("mkdir")
+    assert "Usage:" in shell.execute("ln /a /b")
+    assert "ENOENT:" in shell.execute("cat /nope.txt")
+    assert "Invalid syntax" in shell.execute('write /a.txt "unterminated')
+    assert shell.execute("") == ""
+    assert "MiniFS commands:" in shell.execute("help")
