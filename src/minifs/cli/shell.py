@@ -100,7 +100,10 @@ class Shell:
             return
         readline.set_completer_delims(" \t\n")
         readline.set_completer(self.complete)
-        readline.parse_and_bind("tab: complete")
+        if "libedit" in (readline.__doc__ or ""):
+            readline.parse_and_bind("bind ^I rl_complete")
+        else:
+            readline.parse_and_bind("tab: complete")
 
     def execute(self, line: str) -> str:
         stripped = line.strip()

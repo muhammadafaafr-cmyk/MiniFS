@@ -1,3 +1,10 @@
+import os
+import pty
+import select
+import subprocess
+import sys
+import time
+
 from minifs.cli.shell import Shell
 from minifs.fs.vfs import VirtualFileSystem
 
@@ -75,4 +82,61 @@ def test_shell_multi_mkdir_and_ls_long_flag() -> None:
     out = shell.execute("ls -la")
     assert "Games" in out
     assert "top_score -> /Games/score.txt" in out
+
+
+def test_shell_live_pty_tab_autocompletion() -> None:
+    """End-to-end PTY test proving real <Tab> keystrokes complete paths & commands."""
+    master_fd, slave_fd = pty.openpty()
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "minifs"],
+        stdin=slave_fd,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        close_fds=True,
+    )
+    os.close(slave_fd)
+
+    def read_available(timeout: float = 0.4) -> str:
+        chunks: list[bytes] = []
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            r, _, _ = select.select([master_fd], [], [], remaining)
+            if not r:
+                break
+            try:
+                data = os.read(master_fd, 4096)
+                if not data:
+                    break
+                chunks.append(data)
+            except OSError:
+                break
+        return b"".join(chunks).decode("utf-8", errors="replace")
+
+    try:
+        read_available(0.6)
+        os.write(master_fd, b"mkdir Documents Downloads Pictures Games\n")
+        read_available(0.3)
+
+        # Type `cd Pic<Tab><Enter>` -> must complete to `cd Pictures` and change dir!
+        os.write(master_fd, b"cd Pic\t")
+        time.sleep(0.2)
+        os.write(master_fd, b"\n")
+        out_cd = read_available(0.4)
+
+        os.write(master_fd, b"pwd\n")
+        out_pwd = read_available(0.3)
+
+        os.write(master_fd, b"exit\n")
+        proc.wait(timeout=3)
+    finally:
+        os.close(master_fd)
+        if proc.poll() is None:
+            proc.kill()
+
+    assert "ENOENT" not in out_cd, f"Tab completion failed; output was:\n{out_cd}"
+    assert "/Pictures" in out_pwd, f"Expected cwd /Pictures; got:\n{out_pwd}"
+
 
