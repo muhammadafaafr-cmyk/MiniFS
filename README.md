@@ -20,10 +20,13 @@ Every core data structure in `src/minifs/core/` is implemented **100% from scrat
 ## Quick Start
 
 ```bash
-# Clone and run the interactive shell
+# Run interactive shell (auto-saves atomically to ~/.local/share/minifs/state.json)
 uv run minifs --cache-size 4
 
-# Run tests (43 tests including AST core-purity gate & 500-file stress tests)
+# Run a clean temporary session for viva demos (no disk state)
+uv run minifs --ephemeral --cache-size 4
+
+# Run tests (56 tests including AST core-purity gate, live PTY Tab test & 500-file stress tests)
 uv run pytest -v
 
 # Run linter
@@ -32,11 +35,11 @@ uv run ruff check .
 
 ## Supported Shell Commands
 
-- `mkdir [-p] <path>`, `touch <path>`, `write <path> <text>`, `cat <path>`
-- `ls [path]`, `cd <path | ->`, `pwd`
-- `rm [-r] <path>`, `undo` (atomic subtree restore with safe conflict refusal)
+- `mkdir [-p] <path>...`, `touch <path>`, `write <path> <text>`, `append <path> <text>`, `cat <path>`
+- `ls [-l|-la] [path]`, `tree [path]`, `stat <path>`, `cd <path | ->`, `pwd`
+- `mv <src> <dst>`, `cp [-r] <src> <dst>`, `rm [-r] <path>`, `undo` (atomic subtree restore with safe conflict refusal)
 - `ln -s <target> <link>` (Linux-faithful dangling/cyclic links with DFS `ELOOP`)
-- `find [path] <pattern>` (BFS substring or glob matching)
-- `autocomplete <prefix>` (Prefix Trie global lookup)
+- `find [path] <pattern>` (BFS filename search), `grep <pattern> [path]` (BFS content search)
+- `autocomplete <prefix>` + live `<Tab>` completion (Prefix Trie global lookup, supports GNU `readline` & `libedit`)
 - `du [path] [--top K] [--by size|mtime]` (Binary Max-Heap top-K ranking)
-- `stats`, `help`, `exit` / `quit`
+- `stats`, `clear`, `reset`, `help`, `exit` / `quit`

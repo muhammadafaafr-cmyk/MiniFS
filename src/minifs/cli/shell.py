@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shlex
+from pathlib import Path
 
 try:
     import readline
@@ -11,44 +12,65 @@ except ImportError:  # pragma: no cover
 
 from minifs.fs.errors import MiniFSError
 from minifs.fs.inode import InodeType
+from minifs.fs.persistence import save_snapshot
 from minifs.fs.vfs import VirtualFileSystem
 
 _COMMANDS = (
+    "append",
     "autocomplete",
     "cat",
     "cd",
+    "clear",
+    "cp",
     "du",
     "exit",
     "find",
+    "grep",
     "help",
     "ln",
     "ls",
     "mkdir",
+    "mv",
     "pwd",
     "quit",
+    "reset",
     "rm",
+    "stat",
     "stats",
     "touch",
+    "tree",
     "undo",
     "write",
+)
+
+_MUTATING_COMMANDS = frozenset(
+    {"mkdir", "touch", "write", "append", "rm", "ln", "mv", "cp", "cd", "undo", "reset"}
 )
 
 _HELP_TEXT = """MiniFS commands:
   mkdir [-p] <path>...           Create one or more directories
   touch <path>                   Create empty file or update mtime
   write <path> <text>            Write text content to file
+  append <path> <text>           Append a line of text to file
   cat <path>                     Print file content (uses LRU cache)
   ls [-l|-la] [path]             List directory entries
+  tree [path]                    Visual ASCII N-ary directory tree
+  stat <path>                    Inspect inode metadata and cache status
   cd <path | ->                  Change directory (or '-' for previous)
   pwd                            Print current working directory
+  mv <src> <dst>                 Move or rename file/dir/symlink
+  cp [-r] <src> <dst>            Copy file/symlink or directory (-r)
   rm [-r] <path>                 Remove file, symlink, or directory (-r)
   ln -s <target> <link>          Create symbolic link
-  find [path] <pattern>          BFS search by substring or glob (*.py)
+  find [path] <pattern>          BFS search by filename substring or glob (*.py)
+  grep <pattern> [path]          BFS search inside file contents
   autocomplete <prefix>          Prefix Trie filename lookup (also <Tab>)
   du [path] [--top K] [--by size|mtime]
                                  Binary Max-Heap top-K file ranking
   undo                           Restore last deleted file/subtree
   stats                          Show inode, stack, and LRU cache stats
+  clear                          Clear terminal screen
+  reset                          Wipe filesystem back to an empty '/'
   help                           Show this help
   exit | quit                    Exit MiniFS shell"""
 
@@ -56,8 +78,13 @@ _HELP_TEXT = """MiniFS commands:
 class Shell:
     """Command parser, dispatcher, and interactive REPL with PrefixTrie Tab completion."""
 
-    def __init__(self, vfs: VirtualFileSystem | None = None) -> None:
+    def __init__(
+        self,
+        vfs: VirtualFileSystem | None = None,
+        state_path: Path | None = None,
+    ) -> None:
         self.vfs = vfs if vfs is not None else VirtualFileSystem()
+        self.state_path = state_path
         self._completion_cache: list[str] = []
 
     def complete_candidates(self, text: str, is_command: bool) -> list[str]:
@@ -116,17 +143,30 @@ class Shell:
 
         cmd, args = tokens[0], tokens[1:]
         try:
-            return self._dispatch(cmd, args)
+            result = self._dispatch(cmd, args)
         except MiniFSError as exc:
             return str(exc)
+
+        if self.state_path is not None and cmd in _MUTATING_COMMANDS:
+            save_snapshot(self.vfs, self.state_path)
+        return result
 
     def _dispatch(self, cmd: str, args: list[str]) -> str:
         if cmd == "help":
             return _HELP_TEXT
+        if cmd == "clear":
+            return "\033[2J\033[H"
         if cmd == "pwd":
             return self.vfs.pwd()
         if cmd == "ls":
             return self._handle_ls(args)
+        if cmd == "tree":
+            target = args[0] if args else "."
+            return "\n".join(self.vfs.tree(target))
+        if cmd == "stat":
+            if len(args) != 1:
+                return "Usage: stat <path>"
+            return self._format_stat(args[0])
         if cmd == "cd":
             if len(args) != 1:
                 return "Usage: cd <path | ->"
@@ -153,10 +193,30 @@ class Shell:
                 return "Usage: write <path> <text>"
             self.vfs.write(args[0], " ".join(args[1:]))
             return ""
+        if cmd == "append":
+            if len(args) < 2:
+                return "Usage: append <path> <text>"
+            self.vfs.append(args[0], " ".join(args[1:]))
+            return ""
         if cmd == "cat":
             if len(args) != 1:
                 return "Usage: cat <path>"
             return self.vfs.cat(args[0])
+        if cmd == "mv":
+            if len(args) != 2:
+                return "Usage: mv <src> <dst>"
+            return self.vfs.mv(args[0], args[1])
+        if cmd == "cp":
+            if not args:
+                return "Usage: cp [-r] <src> <dst>"
+            recursive = False
+            if args[0] == "-r":
+                recursive = True
+                args = args[1:]
+            if len(args) != 2:
+                return "Usage: cp [-r] <src> <dst>"
+            self.vfs.cp(args[0], args[1], recursive=recursive)
+            return ""
         if cmd == "rm":
             if not args:
                 return "Usage: rm [-r] <path>"
@@ -179,6 +239,14 @@ class Shell:
             if len(args) == 2:
                 return "\n".join(self.vfs.find(args[1], path=args[0]))
             return "Usage: find [path] <pattern>"
+        if cmd == "grep":
+            if len(args) == 1:
+                hits = self.vfs.grep(args[0], path=".")
+            elif len(args) == 2:
+                hits = self.vfs.grep(args[0], path=args[1])
+            else:
+                return "Usage: grep <pattern> [path]"
+            return "\n".join(f"{fpath}:{lineno}: {line}" for fpath, lineno, line in hits)
         if cmd == "autocomplete":
             if len(args) != 1:
                 return "Usage: autocomplete <prefix>"
@@ -188,9 +256,26 @@ class Shell:
         if cmd == "undo":
             restored = self.vfs.undo()
             return f"Restored: {restored}"
+        if cmd == "reset":
+            self.vfs.reset()
+            return "Filesystem reset to empty '/'"
         if cmd == "stats":
             return self._format_stats()
         return f"Unknown command: '{cmd}' (type 'help' for commands)"
+
+    def _format_stat(self, path: str) -> str:
+        info = self.vfs.stat(path)
+        lines = [
+            f"Path:   {info['path']}",
+            f"Inode:  {info['inode_id']}",
+            f"Type:   {info['type']}",
+            f"Size:   {info['size']} B",
+            f"MTime:  {info['mtime']}",
+            f"Cached: {info['cached']}",
+        ]
+        if info["target"] is not None:
+            lines.append(f"Target: {info['target']}")
+        return "\n".join(lines)
 
     def _handle_ls(self, args: list[str]) -> str:
         long_fmt = False
@@ -246,6 +331,7 @@ class Shell:
         s = self.vfs.stats()
         order = s["cache_mru_to_lru"]
         order_str = " -> ".join(order) if isinstance(order, list) and order else "(empty)"
+        state_str = str(self.state_path) if self.state_path is not None else "ephemeral (in-memory)"
         return (
             f"Inodes:    {s['total_inodes']} "
             f"(dirs={s['dirs']}, files={s['files']}, symlinks={s['symlinks']})\n"
@@ -253,12 +339,14 @@ class Shell:
             f"LRU Cache: {s['cache_size']}/{s['cache_capacity']} "
             f"(hits={s['cache_hits']}, misses={s['cache_misses']}, "
             f"evictions={s['cache_evictions']})\n"
-            f"MRU->LRU:  {order_str}"
+            f"MRU->LRU:  {order_str}\n"
+            f"State:     {state_str}"
         )
 
     def run(self) -> None:
         self._setup_readline()
-        print("MiniFS Interactive Shell (type 'help' for commands, <Tab> to autocomplete)")
+        mode = f"persistent: {self.state_path}" if self.state_path is not None else "ephemeral"
+        print(f"MiniFS Interactive Shell ({mode}; 'help' for commands, <Tab> to autocomplete)")
         while True:
             try:
                 line = input(f"minifs:{self.vfs.pwd()}$ ")
@@ -269,4 +357,7 @@ class Shell:
                 break
             output = self.execute(line)
             if output:
-                print(output)
+                if output == "\033[2J\033[H":
+                    print(output, end="", flush=True)
+                else:
+                    print(output)

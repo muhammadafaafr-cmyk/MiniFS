@@ -4,8 +4,10 @@ import select
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from minifs.cli.shell import Shell
+from minifs.fs.persistence import load_snapshot
 from minifs.fs.vfs import VirtualFileSystem
 
 
@@ -88,7 +90,7 @@ def test_shell_live_pty_tab_autocompletion() -> None:
     """End-to-end PTY test proving real <Tab> keystrokes complete paths & commands."""
     master_fd, slave_fd = pty.openpty()
     proc = subprocess.Popen(
-        [sys.executable, "-m", "minifs"],
+        [sys.executable, "-m", "minifs", "--ephemeral"],
         stdin=slave_fd,
         stdout=slave_fd,
         stderr=slave_fd,
@@ -138,5 +140,36 @@ def test_shell_live_pty_tab_autocompletion() -> None:
 
     assert "ENOENT" not in out_cd, f"Tab completion failed; output was:\n{out_cd}"
     assert "/Pictures" in out_pwd, f"Expected cwd /Pictures; got:\n{out_pwd}"
+
+
+def test_shell_extended_commands_and_autosave_persistence(tmp_path: Path) -> None:
+    snap = tmp_path / "minifs_state.json"
+
+    s1 = Shell(load_snapshot(snap), state_path=snap)
+    assert s1.execute("mkdir -p /notes/dsa") == ""
+    assert s1.execute('write /notes/dsa/plan.txt "learn trees"') == ""
+    assert s1.execute('append /notes/dsa/plan.txt "learn graphs"') == ""
+    assert s1.execute("cp /notes/dsa/plan.txt /notes/plan_copy.txt") == ""
+    assert s1.execute("mv /notes/plan_copy.txt /notes/backup.txt") == "/notes/backup.txt"
+
+    tree_out = s1.execute("tree /notes")
+    assert "/notes/" in tree_out and "backup.txt" in tree_out
+
+    stat_out = s1.execute("stat /notes/dsa/plan.txt")
+    assert "Inode:" in stat_out and "Type:" in stat_out
+
+    grep_out = s1.execute("grep graphs /notes")
+    assert "/notes/dsa/plan.txt:2: learn graphs" in grep_out
+
+    # Start brand-new Shell from disk snapshot (simulating restart after Ctrl+C)
+    s2 = Shell(load_snapshot(snap), state_path=snap)
+    assert s2.execute("cat /notes/dsa/plan.txt") == "learn trees\nlearn graphs"
+    assert s2.execute("cat /notes/backup.txt") == "learn trees\nlearn graphs"
+
+    # Reset clears both memory and persisted state
+    assert "reset" in s2.execute("reset").lower()
+    s3 = Shell(load_snapshot(snap), state_path=snap)
+    assert s3.execute("ls /") == ""
+
 
 
