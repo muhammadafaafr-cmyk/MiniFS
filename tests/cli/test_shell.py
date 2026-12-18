@@ -42,3 +42,37 @@ def test_shell_error_and_unknown_command_handling() -> None:
     assert "Invalid syntax" in shell.execute('write /a.txt "unterminated')
     assert shell.execute("") == ""
     assert "MiniFS commands:" in shell.execute("help")
+
+
+def test_shell_tab_completion_uses_prefix_trie_and_commands() -> None:
+    shell = Shell()
+    shell.execute("mkdir Downloads Documents Projects")
+    shell.execute("write /Documents/notes.txt hello")
+
+    # Command completion
+    assert shell.complete_candidates("au", is_command=True) == ["autocomplete"]
+    assert "mkdir" in shell.complete_candidates("m", is_command=True)
+
+    # Path completion in cwd via PrefixTrie (cd Dow<Tab> -> Downloads)
+    assert shell.complete_candidates("Dow", is_command=False) == ["Downloads"]
+    assert shell.complete_candidates("Do", is_command=False) == ["Documents", "Downloads"]
+
+    # Absolute path completion
+    assert shell.complete_candidates("/Documents/no", is_command=False) == ["/Documents/notes.txt"]
+
+    # readline completer state protocol
+    assert shell.complete("Dow", 0) == "Downloads"
+    assert shell.complete("Dow", 1) is None
+
+
+def test_shell_multi_mkdir_and_ls_long_flag() -> None:
+    shell = Shell()
+    assert shell.execute("mkdir Pictures Games Music") == ""
+    assert shell.execute("ls") == "Games\nMusic\nPictures"
+
+    shell.execute("write /Games/score.txt 100")
+    shell.execute("ln -s /Games/score.txt /top_score")
+    out = shell.execute("ls -la")
+    assert "Games" in out
+    assert "top_score -> /Games/score.txt" in out
+

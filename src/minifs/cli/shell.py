@@ -4,21 +4,47 @@ from __future__ import annotations
 
 import shlex
 
+try:
+    import readline
+except ImportError:  # pragma: no cover
+    readline = None  # type: ignore[assignment]
+
 from minifs.fs.errors import MiniFSError
+from minifs.fs.inode import InodeType
 from minifs.fs.vfs import VirtualFileSystem
 
+_COMMANDS = (
+    "autocomplete",
+    "cat",
+    "cd",
+    "du",
+    "exit",
+    "find",
+    "help",
+    "ln",
+    "ls",
+    "mkdir",
+    "pwd",
+    "quit",
+    "rm",
+    "stats",
+    "touch",
+    "undo",
+    "write",
+)
+
 _HELP_TEXT = """MiniFS commands:
-  mkdir [-p] <path>              Create directory
+  mkdir [-p] <path>...           Create one or more directories
   touch <path>                   Create empty file or update mtime
   write <path> <text>            Write text content to file
   cat <path>                     Print file content (uses LRU cache)
-  ls [path]                      List directory entries
+  ls [-l|-la] [path]             List directory entries
   cd <path | ->                  Change directory (or '-' for previous)
   pwd                            Print current working directory
   rm [-r] <path>                 Remove file, symlink, or directory (-r)
   ln -s <target> <link>          Create symbolic link
   find [path] <pattern>          BFS search by substring or glob (*.py)
-  autocomplete <prefix>          Prefix Trie filename lookup
+  autocomplete <prefix>          Prefix Trie filename lookup (also <Tab>)
   du [path] [--top K] [--by size|mtime]
                                  Binary Max-Heap top-K file ranking
   undo                           Restore last deleted file/subtree
@@ -28,10 +54,53 @@ _HELP_TEXT = """MiniFS commands:
 
 
 class Shell:
-    """Command parser, dispatcher, and interactive REPL for MiniFS."""
+    """Command parser, dispatcher, and interactive REPL with PrefixTrie Tab completion."""
 
     def __init__(self, vfs: VirtualFileSystem | None = None) -> None:
         self.vfs = vfs if vfs is not None else VirtualFileSystem()
+        self._completion_cache: list[str] = []
+
+    def complete_candidates(self, text: str, is_command: bool) -> list[str]:
+        """Compute Tab-completion matches for commands or VFS paths via PrefixTrie."""
+        if is_command:
+            return [cmd for cmd in _COMMANDS if cmd.startswith(text)]
+
+        prefix = text.rsplit("/", 1)[-1]
+        all_paths = self.vfs.autocomplete(prefix)
+
+        if text.startswith("/"):
+            return [p for p in all_paths if p.startswith(text)]
+
+        cwd = self.vfs.pwd()
+        cwd_prefix = "/" if cwd == "/" else f"{cwd}/"
+        local_matches = [
+            p[len(cwd_prefix) :]
+            for p in all_paths
+            if p.startswith(cwd_prefix) and p[len(cwd_prefix) :].startswith(text)
+        ]
+        if local_matches:
+            return sorted(local_matches)
+        return [p for p in all_paths if p.rsplit("/", 1)[-1].startswith(prefix)]
+
+    def complete(self, text: str, state: int) -> str | None:
+        """Readline completer callback backed by MiniFS's PrefixTrie."""
+        if state == 0:
+            is_cmd = False
+            if readline is not None:
+                buf = readline.get_line_buffer()
+                begidx = readline.get_begidx()
+                is_cmd = bool(buf.strip()) and begidx == len(buf) - len(buf.lstrip())
+            self._completion_cache = self.complete_candidates(text, is_command=is_cmd)
+        if state < len(self._completion_cache):
+            return self._completion_cache[state]
+        return None
+
+    def _setup_readline(self) -> None:
+        if readline is None:
+            return
+        readline.set_completer_delims(" \t\n")
+        readline.set_completer(self.complete)
+        readline.parse_and_bind("tab: complete")
 
     def execute(self, line: str) -> str:
         stripped = line.strip()
@@ -54,22 +123,22 @@ class Shell:
         if cmd == "pwd":
             return self.vfs.pwd()
         if cmd == "ls":
-            target = args[0] if args else "."
-            return "\n".join(self.vfs.ls(target))
+            return self._handle_ls(args)
         if cmd == "cd":
             if len(args) != 1:
                 return "Usage: cd <path | ->"
             return self.vfs.cd(args[0])
         if cmd == "mkdir":
             if not args:
-                return "Usage: mkdir [-p] <path>"
+                return "Usage: mkdir [-p] <path>..."
             parents = False
             if args[0] == "-p":
                 parents = True
                 args = args[1:]
-            if len(args) != 1:
-                return "Usage: mkdir [-p] <path>"
-            self.vfs.mkdir(args[0], parents=parents)
+            if not args:
+                return "Usage: mkdir [-p] <path>..."
+            for path in args:
+                self.vfs.mkdir(path, parents=parents)
             return ""
         if cmd == "touch":
             if len(args) != 1:
@@ -120,6 +189,29 @@ class Shell:
             return self._format_stats()
         return f"Unknown command: '{cmd}' (type 'help' for commands)"
 
+    def _handle_ls(self, args: list[str]) -> str:
+        long_fmt = False
+        target = "."
+        for tok in args:
+            if tok in ("-l", "-la", "-al", "-a"):
+                long_fmt = long_fmt or ("l" in tok)
+            else:
+                target = tok
+        if not long_fmt:
+            return "\n".join(self.vfs.ls(target))
+
+        lines: list[str] = []
+        for name, inode in self.vfs.ls_detailed(target):
+            if inode.inode_type is InodeType.DIR:
+                kind = "d"
+            elif inode.inode_type is InodeType.SYMLINK:
+                kind = "l"
+            else:
+                kind = "-"
+            suffix = f" -> {inode.target}" if inode.target is not None else ""
+            lines.append(f"{kind}  {inode.size:>7} B  mtime={inode.mtime:<4}  {name}{suffix}")
+        return "\n".join(lines)
+
     def _handle_du(self, args: list[str]) -> str:
         path = "/"
         top = 5
@@ -162,7 +254,8 @@ class Shell:
         )
 
     def run(self) -> None:
-        print("MiniFS Interactive Shell (type 'help' for commands, 'exit' to quit)")
+        self._setup_readline()
+        print("MiniFS Interactive Shell (type 'help' for commands, <Tab> to autocomplete)")
         while True:
             try:
                 line = input(f"minifs:{self.vfs.pwd()}$ ")

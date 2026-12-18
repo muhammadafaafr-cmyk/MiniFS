@@ -266,6 +266,15 @@ class VirtualFileSystem:
             return [node.name]
         return sorted(child.name for child in node.list_children())
 
+    def ls_detailed(self, path: str = ".") -> list[tuple[str, Inode]]:
+        abs_path = self.normalize_path(path)
+        node = self._resolve_terminal(self._walk(abs_path))
+        inode = self._get_inode(node)
+        if inode.inode_type is not InodeType.DIR:
+            return [(node.name, inode)]
+        children = sorted(node.list_children(), key=lambda c: c.name)
+        return [(child.name, self._get_inode(child)) for child in children]
+
     def cd(self, path: str) -> str:
         if path == "-":
             if self._cd_history.is_empty():
