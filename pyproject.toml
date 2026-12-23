@@ -3,10 +3,13 @@ name = "minifs"
 version = "0.1.0"
 description = "In-Memory Linux Virtual File System & Search CLI built with 8 from-scratch data structures."
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "pyside6-essentials>=6.12.1",
+]
 
 [project.scripts]
 minifs = "minifs.__main__:main"
+minifs-gui = "minifs.gui.app:main"
 
 [build-system]
 requires = ["hatchling"]

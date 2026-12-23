@@ -456,6 +456,33 @@ class VirtualFileSystem:
             _UndoRecord(parent_path=parent_path, root_node=target, entries=entries)
         )
 
+    def peek_undo(self) -> dict[str, object] | None:
+        """Return metadata about the top restorable Undo Stack entry, or None if empty."""
+        if self._undo_stack.is_empty():
+            return None
+
+        record = self._undo_stack.peek()
+        restored_path = (
+            f"/{record.root_node.name}"
+            if record.parent_path == "/"
+            else f"{record.parent_path}/{record.root_node.name}"
+        )
+        root_inode = next(
+            e_inode for e_node, e_inode in record.entries if e_node is record.root_node
+        )
+        return {
+            "path": restored_path,
+            "parent_path": record.parent_path,
+            "name": record.root_node.name,
+            "type": root_inode.inode_type.value,
+            "item_count": len(record.entries),
+            "total_size": sum(
+                e_inode.size
+                for _, e_inode in record.entries
+                if e_inode.inode_type is InodeType.FILE
+            ),
+        }
+
     def undo(self) -> str:
         if self._undo_stack.is_empty():
             raise InvalidOperationError("Nothing to undo")

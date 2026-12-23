@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import tempfile
 from pathlib import Path
 
 from minifs.fs.errors import InvalidOperationError
@@ -13,15 +15,25 @@ DEFAULT_STATE_PATH = Path.home() / ".local" / "share" / "minifs" / "state.json"
 
 
 def save_snapshot(vfs: VirtualFileSystem, path: Path) -> None:
-    """Persist VFS state atomically using a staged .tmp file, fsync, and os.replace."""
+    """Persist VFS state atomically using a unique staged .tmp file, fsync, and os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(f"{path.suffix}.tmp")
     payload = json.dumps(vfs.to_snapshot(), indent=2)
-    with tmp_path.open("w", encoding="utf-8") as handle:
-        handle.write(payload)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp_path, path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.{os.getpid()}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def load_snapshot(path: Path, cache_capacity: int = 4) -> VirtualFileSystem:

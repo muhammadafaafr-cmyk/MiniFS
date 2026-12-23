@@ -23,14 +23,18 @@ Every core data structure in `src/minifs/core/` is implemented **100% from scrat
 # Run interactive shell (auto-saves atomically to ~/.local/share/minifs/state.json)
 uv run minifs --cache-size 4
 
+# Launch the native desktop File Explorer GUI (shares state.json with CLI)
+uv run minifs-gui
+
 # Run a clean temporary session for viva demos (no disk state)
 uv run minifs --ephemeral --cache-size 4
+uv run minifs-gui --ephemeral
 
-# Run tests (56 tests including AST core-purity gate, live PTY Tab test & 500-file stress tests)
+# Run tests (140 tests including AST core-purity gate, GUI offscreen tests & 500-file stress tests)
 uv run pytest -v
 
 # Run linter
-uv run ruff check .
+uv run ruff check src tests
 ```
 
 ## Supported Shell Commands

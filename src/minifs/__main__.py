@@ -34,6 +34,12 @@ def main() -> None:
         action="store_true",
         help="Run purely in-memory without loading or saving a snapshot file",
     )
+    parser.add_argument(
+        "--cwd",
+        type=str,
+        default=None,
+        help="Initial working directory inside MiniFS",
+    )
     args = parser.parse_args()
 
     state_path: Path | None = None if args.ephemeral else args.state
@@ -45,6 +51,13 @@ def main() -> None:
     except MiniFSError as exc:
         print(f"Error loading MiniFS state: {exc}", file=sys.stderr)
         sys.exit(1)
+
+    if args.cwd is not None:
+        try:
+            vfs.cd(args.cwd)
+        except MiniFSError as exc:
+            print(f"Error changing directory to '{args.cwd}': {exc}", file=sys.stderr)
+            sys.exit(1)
 
     Shell(vfs, state_path=state_path).run()
 
